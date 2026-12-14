@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react'
+import type { Session } from '@supabase/supabase-js'
 import './App.css'
+import { ensureAnonymousSession, isSupabaseConfigured, supabase } from './lib/supabase'
 
 type TransactionType = 'income' | 'expense'
 
@@ -10,6 +12,11 @@ type Transaction = {
   date: string
   amount: number
   type: TransactionType
+}
+
+type Profile = {
+  name: string
+  email: string
 }
 
 type IconName =
@@ -31,8 +38,8 @@ type IconName =
   | 'briefcase'
   | 'close'
   | 'trash'
+  | 'edit'
 
-const STORAGE_KEY = 'cashflow-tracker-transactions'
 const THEME_KEY = 'cashflow-tracker-theme'
 
 const iconContent: Record<IconName, ReactNode> = {
@@ -54,6 +61,7 @@ const iconContent: Record<IconName, ReactNode> = {
   briefcase: <><rect x="3" y="7" width="18" height="14" rx="2" /><path d="M8 7V5a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2m-13 5h18m-11 0v2h4v-2" /></>,
   close: <><path d="m18 6-12 12M6 6l12 12" /></>,
   trash: <><path d="M4 7h16M10 11v6m4-6v6M5 7l1 14h12l1-14M9 7V4h6v3" /></>,
+  edit: <><path d="m15 5 4 4M4 20l4-.8L19 8a2.1 2.1 0 0 0-3-3L5 16l-1 4Z" /></>,
 }
 
 function Icon({ name, size = 20 }: { name: IconName; size?: number }) {
@@ -80,43 +88,8 @@ function dateDaysAgo(days: number) {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
 }
 
-function createStarterTransactions(): Transaction[] {
-  return [
-    { id: 'starter-1', description: 'Gaji bulanan', category: 'Gaji', date: dateDaysAgo(1), amount: 8500000, type: 'income' },
-    { id: 'starter-2', description: 'Belanja kebutuhan', category: 'Belanja', date: dateDaysAgo(1), amount: 425000, type: 'expense' },
-    { id: 'starter-3', description: 'Kopi dan sarapan', category: 'Makanan', date: dateDaysAgo(2), amount: 68000, type: 'expense' },
-    { id: 'starter-4', description: 'Tagihan listrik', category: 'Tagihan', date: dateDaysAgo(3), amount: 385000, type: 'expense' },
-    { id: 'starter-5', description: 'Proyek freelance', category: 'Freelance', date: dateDaysAgo(5), amount: 1250000, type: 'income' },
-    { id: 'starter-6', description: 'Transportasi', category: 'Transportasi', date: dateDaysAgo(6), amount: 145000, type: 'expense' },
-  ]
-}
-
-function isTransaction(value: unknown): value is Transaction {
-  if (typeof value !== 'object' || value === null) return false
-  const item = value as Record<string, unknown>
-  return (
-    typeof item.id === 'string' &&
-    typeof item.description === 'string' &&
-    typeof item.category === 'string' &&
-    typeof item.date === 'string' &&
-    typeof item.amount === 'number' &&
-    Number.isFinite(item.amount) &&
-    (item.type === 'income' || item.type === 'expense')
-  )
-}
-
-function loadTransactions(): { transactions: Transaction[]; error: string | null } {
-  try {
-    const stored = window.localStorage.getItem(STORAGE_KEY)
-    if (stored === null) return { transactions: createStarterTransactions(), error: null }
-    const parsed: unknown = JSON.parse(stored)
-    if (!Array.isArray(parsed) || !parsed.every(isTransaction)) {
-      return { transactions: createStarterTransactions(), error: 'Data transaksi tersimpan tidak valid. Data contoh ditampilkan.' }
-    }
-    return { transactions: parsed, error: null }
-  } catch {
-    return { transactions: createStarterTransactions(), error: 'Data lokal tidak dapat dibaca. Periksa pengaturan penyimpanan browser.' }
-  }
+function getInitials(name: string) {
+  return name.trim().split(/\s+/).slice(0, 2).map((part) => part[0]?.toLocaleUpperCase('id-ID') ?? '').join('')
 }
 
 function formatCurrency(amount: number) {
@@ -140,9 +113,29 @@ function getMonthKey(date: Date) {
 }
 
 function App() {
-  const [initialData] = useState(loadTransactions)
-  const [transactions, setTransactions] = useState(initialData.transactions)
-  const [storageError, setStorageError] = useState(initialData.error)
+  const [session, setSession] = useState<Session | null>(null)
+  const [isAuthLoading, setIsAuthLoading] = useState(isSupabaseConfigured)
+  const [authError, setAuthError] = useState<string | null>(null)
+  const [authRetryCount, setAuthRetryCount] = useState(0)
+  const [transactions, setTransactions] = useState<Transaction[]>([])
+  const [loadedTransactionsForUser, setLoadedTransactionsForUser] = useState<string | null>(null)
+  const [storageError, setStorageError] = useState<string | null>(null)
+  const [isSavingTransaction, setIsSavingTransaction] = useState(false)
+  const userId = session?.user.id
+  const isTransactionsLoading = Boolean(userId && loadedTransactionsForUser !== userId)
+  const userName = session?.user.user_metadata.full_name
+  const visibleTransactions = useMemo(
+    () => userId && loadedTransactionsForUser === userId ? transactions : [],
+    [loadedTransactionsForUser, transactions, userId],
+  )
+  const profile: Profile = {
+    name: typeof userName === 'string' && userName.trim()
+      ? userName
+      : session?.user.is_anonymous
+        ? 'Tamu'
+        : session?.user.email?.split('@')[0] ?? 'Pengguna',
+    email: session?.user.email ?? '',
+  }
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     try {
       return window.localStorage.getItem(THEME_KEY) === 'dark' ? 'dark' : 'light'
@@ -154,21 +147,78 @@ function App() {
   const [query, setQuery] = useState('')
   const [typeFilter, setTypeFilter] = useState<'all' | TransactionType>('all')
   const [isModalOpen, setIsModalOpen] = useState(false)
+  const [isProfileModalOpen, setIsProfileModalOpen] = useState(false)
   const [activeNav, setActiveNav] = useState<'overview' | 'transactions'>('overview')
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme
   }, [theme])
 
-  function saveTransactions(nextTransactions: Transaction[]) {
-    try {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(nextTransactions))
-      setStorageError(null)
-    } catch {
-      setStorageError('Perubahan belum tersimpan. Periksa ruang penyimpanan browser Anda.')
+  useEffect(() => {
+    if (!supabase) return
+
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((event, nextSession) => {
+      setSession(nextSession)
+      if (nextSession) {
+        setIsAuthLoading(false)
+        setAuthError(null)
+      }
+      if (event === 'SIGNED_OUT') {
+        setTransactions([])
+        setLoadedTransactionsForUser(null)
+      }
+    })
+
+    let isActive = true
+    void ensureAnonymousSession()
+      .then((nextSession) => {
+        if (!isActive) return
+        setSession(nextSession)
+        setAuthError(null)
+      })
+      .catch((error: unknown) => {
+        if (!isActive) return
+        setAuthError(error instanceof Error ? error.message : 'Sesi tamu Supabase gagal dibuat.')
+      })
+      .finally(() => {
+        if (isActive) setIsAuthLoading(false)
+      })
+
+    return () => {
+      isActive = false
+      subscription.unsubscribe()
     }
-    setTransactions(nextTransactions)
-  }
+  }, [authRetryCount])
+
+  useEffect(() => {
+    if (!supabase || !userId) return
+
+    let isActive = true
+    void supabase
+      .from('transactions')
+      .select('id, title, category, date, amount, type')
+      .order('date', { ascending: false })
+      .then(({ data, error }) => {
+        if (!isActive) return
+        if (error) {
+          setStorageError(`Transaksi gagal dimuat: ${error.message}`)
+          setTransactions([])
+        } else {
+          setTransactions((data ?? []).map((item) => ({
+            id: item.id,
+            description: item.title,
+            category: item.category,
+            date: item.date,
+            amount: Number(item.amount),
+            type: item.type as TransactionType,
+          })))
+          setStorageError(null)
+        }
+        setLoadedTransactionsForUser(userId)
+      })
+
+    return () => { isActive = false }
+  }, [userId])
 
   function toggleTheme() {
     const nextTheme = theme === 'light' ? 'dark' : 'light'
@@ -180,13 +230,30 @@ function App() {
     }
   }
 
+  async function saveProfile(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const formData = new FormData(event.currentTarget)
+    const name = String(formData.get('name')).trim()
+    if (!name) return
+
+    if (!supabase) return
+    const { data, error } = await supabase.auth.updateUser({ data: { full_name: name } })
+    if (error) {
+      setStorageError(`Profil gagal disimpan: ${error.message}`)
+      return
+    }
+    if (session) setSession({ ...session, user: data.user })
+    setStorageError(null)
+    setIsProfileModalOpen(false)
+  }
+
   const monthTransactions = useMemo(
-    () => transactions.filter((item) => item.date.startsWith(month)),
-    [month, transactions],
+    () => visibleTransactions.filter((item) => item.date.startsWith(month)),
+    [month, visibleTransactions],
   )
   const income = monthTransactions.filter((item) => item.type === 'income').reduce((sum, item) => sum + item.amount, 0)
   const expense = monthTransactions.filter((item) => item.type === 'expense').reduce((sum, item) => sum + item.amount, 0)
-  const balance = transactions.reduce((sum, item) => sum + (item.type === 'income' ? item.amount : -item.amount), 0)
+  const balance = visibleTransactions.reduce((sum, item) => sum + (item.type === 'income' ? item.amount : -item.amount), 0)
 
   const filteredTransactions = useMemo(() => {
     const normalizedQuery = query.trim().toLocaleLowerCase('id-ID')
@@ -201,7 +268,7 @@ function App() {
     return Array.from({ length: 6 }, (_, index) => {
       const date = new Date(now.getFullYear(), now.getMonth() - (5 - index), 1)
       const key = getMonthKey(date)
-      const items = transactions.filter((item) => item.date.startsWith(key))
+      const items = visibleTransactions.filter((item) => item.date.startsWith(key))
       return {
         key,
         label: new Intl.DateTimeFormat('id-ID', { month: 'short' }).format(date),
@@ -209,31 +276,95 @@ function App() {
         expense: items.filter((item) => item.type === 'expense').reduce((sum, item) => sum + item.amount, 0),
       }
     })
-  }, [transactions])
+  }, [visibleTransactions])
   const maxChartValue = Math.max(...chartData.flatMap((item) => [item.income, item.expense]), 1)
 
-  function addTransaction(event: FormEvent<HTMLFormElement>) {
+  async function addTransaction(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     const formData = new FormData(event.currentTarget)
     const amount = Number(formData.get('amount'))
     const description = String(formData.get('description')).trim()
-    if (!description || !Number.isFinite(amount) || amount <= 0) return
+    if (!description || !Number.isFinite(amount) || amount <= 0 || !supabase || !session?.user) return
 
-    const transaction: Transaction = {
-      id: crypto.randomUUID(),
-      description,
+    const transaction = {
+      user_id: session.user.id,
+      title: description,
       category: String(formData.get('category')),
       date: String(formData.get('date')),
       amount,
       type: String(formData.get('type')) as TransactionType,
     }
-    saveTransactions([transaction, ...transactions])
-    setMonth(transaction.date.slice(0, 7))
+    setIsSavingTransaction(true)
+    const { data, error } = await supabase
+      .from('transactions')
+      .insert(transaction)
+      .select('id, title, category, date, amount, type')
+      .single()
+    setIsSavingTransaction(false)
+    if (error) {
+      setStorageError(`Transaksi gagal disimpan: ${error.message}`)
+      return
+    }
+    setTransactions((current) => [{
+      id: data.id,
+      description: data.title,
+      category: data.category,
+      date: data.date,
+      amount: Number(data.amount),
+      type: data.type as TransactionType,
+    }, ...current])
+    setStorageError(null)
+    setMonth(data.date.slice(0, 7))
     setIsModalOpen(false)
   }
 
-  function deleteTransaction(id: string) {
-    saveTransactions(transactions.filter((item) => item.id !== id))
+  async function deleteTransaction(id: string) {
+    if (!supabase) return
+    const { error } = await supabase.from('transactions').delete().eq('id', id)
+    if (error) {
+      setStorageError(`Transaksi gagal dihapus: ${error.message}`)
+      return
+    }
+    setTransactions((current) => current.filter((item) => item.id !== id))
+    setStorageError(null)
+  }
+
+  if (!isSupabaseConfigured || !supabase) {
+    return (
+      <main className="auth-page">
+        <section className="auth-card">
+          <div className="auth-brand"><span className="brand-mark">C</span><span>cashflow<span className="brand-period">.</span></span></div>
+          <h1>Konfigurasi Supabase diperlukan</h1>
+          <p className="auth-description">Tambahkan <code>VITE_SUPABASE_URL</code> dan <code>VITE_SUPABASE_ANON_KEY</code> ke file <code>.env</code>, lalu mulai ulang server Vite.</p>
+        </section>
+      </main>
+    )
+  }
+
+  if (isAuthLoading) {
+    return <main className="auth-page"><p className="auth-description">Menyiapkan dashboard...</p></main>
+  }
+
+  if (!session) {
+    return (
+      <main className="auth-page">
+        <section className="auth-card">
+          <div className="auth-brand"><span className="brand-mark">C</span><span>cashflow<span className="brand-period">.</span></span></div>
+          <h1>Dashboard belum bisa dibuka</h1>
+          <p className="auth-description">Aktifkan <strong>Anonymous Sign-Ins</strong> di Supabase pada Authentication → Sign In / Providers, lalu coba lagi.</p>
+          {authError && <div className="storage-notice" role="alert">{authError}</div>}
+          <button
+            className="button button-primary auth-submit"
+            onClick={() => {
+              setIsAuthLoading(true)
+              setAuthRetryCount((count) => count + 1)
+            }}
+          >
+            Coba lagi
+          </button>
+        </section>
+      </main>
+    )
   }
 
   const monthLabel = new Intl.DateTimeFormat('id-ID', { month: 'long', year: 'numeric' })
@@ -271,11 +402,16 @@ function App() {
             <span>Mode {theme === 'light' ? 'gelap' : 'terang'}</span>
             <span className={`theme-switch ${theme === 'dark' ? 'on' : ''}`}><span /></span>
           </button>
-          <div className="profile-card">
-            <div className="avatar">A</div>
-            <div className="profile-copy"><strong>Ardi Pratama</strong><span>Personal</span></div>
-            <span className="profile-dot" />
-          </div>
+          <button
+            className="profile-card"
+            aria-label={`Edit profil ${profile.name}`}
+            title="Edit profil"
+            onClick={() => setIsProfileModalOpen(true)}
+          >
+            <span className="avatar">{getInitials(profile.name)}</span>
+            <span className="profile-copy"><strong>{profile.name}</strong><span>{profile.email || 'Mode tamu'}</span></span>
+            <span className="profile-edit-icon"><Icon name="edit" size={15} /></span>
+          </button>
           <p className="sidebar-footnote">Kelola keuangan dengan lebih tenang.</p>
         </div>
       </aside>
@@ -398,7 +534,9 @@ function App() {
               </label>
             </div>
 
-            {filteredTransactions.length ? (
+            {isTransactionsLoading ? (
+              <div className="empty-state"><p>Memuat transaksi...</p></div>
+            ) : filteredTransactions.length ? (
               <div className="table-wrap">
                 <table>
                   <thead><tr><th>TRANSAKSI</th><th>KATEGORI</th><th>TANGGAL</th><th>JENIS</th><th className="amount-heading">JUMLAH</th><th><span className="sr-only">Aksi</span></th></tr></thead>
@@ -431,7 +569,7 @@ function App() {
                 {!query && typeFilter === 'all' && <button className="button button-primary" onClick={() => setIsModalOpen(true)}><Icon name="plus" size={17} />Tambah transaksi</button>}
               </div>
             )}
-            <div className="table-footer"><span>Menampilkan {filteredTransactions.length} dari {monthTransactions.length} transaksi</span><span>Disimpan secara lokal di perangkat ini</span></div>
+            <div className="table-footer"><span>Menampilkan {filteredTransactions.length} dari {monthTransactions.length} transaksi</span><span>Disimpan di Supabase</span></div>
           </section>
           <footer className="page-footer"><span>© {new Date().getFullYear()} Cashflow</span><span>Dibuat untuk mengelola keuangan dengan lebih baik.</span></footer>
         </div>
@@ -469,7 +607,28 @@ function App() {
               </label>
               <div className="modal-actions">
                 <button type="button" className="button button-outline" onClick={() => setIsModalOpen(false)}>Batal</button>
-                <button type="submit" className="button button-primary"><Icon name="plus" size={17} />Simpan transaksi</button>
+                <button type="submit" className="button button-primary" disabled={isSavingTransaction}><Icon name="plus" size={17} />{isSavingTransaction ? 'Menyimpan...' : 'Simpan transaksi'}</button>
+              </div>
+            </form>
+          </section>
+        </div>
+      )}
+
+      {isProfileModalOpen && (
+        <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setIsProfileModalOpen(false) }}>
+          <section className="transaction-modal profile-modal" role="dialog" aria-modal="true" aria-labelledby="profile-modal-title">
+            <div className="modal-heading">
+              <div><span className="modal-kicker">PENGATURAN AKUN</span><h2 id="profile-modal-title">Edit profil</h2></div>
+              <button className="icon-button" aria-label="Tutup formulir profil" onClick={() => setIsProfileModalOpen(false)}><Icon name="close" size={19} /></button>
+            </div>
+            <form onSubmit={saveProfile}>
+              <label className="form-label">Nama
+                <input name="name" defaultValue={profile.name} placeholder="Nama kamu" required maxLength={60} autoFocus />
+              </label>
+              <p className="auth-description">Mode tamu: sesi ini tersimpan di browser ini. Jika data browser dihapus atau berpindah perangkat, akses ke transaksi tamu ini tidak dapat dipulihkan.</p>
+              <div className="modal-actions">
+                <button type="button" className="button button-outline" onClick={() => setIsProfileModalOpen(false)}>Batal</button>
+                <button type="submit" className="button button-primary">Simpan profil</button>
               </div>
             </form>
           </section>
